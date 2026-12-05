@@ -2,12 +2,22 @@
 
 set -e
 
+# Autograding action запускает команду с урезанным env, но передаёт HOME.
+# Поэтому значения, записанные workflow в $HOME/.rsoi-env, читаем здесь.
+if [[ -f "$HOME/.rsoi-env" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$HOME/.rsoi-env"
+  set +a
+fi
+
 variant=${1:-${VARIANT:-v1}}
 base_url=${BASE_URL:-http://localhost:8080}
 
-newman_args=(
-  --env-var "serviceUrl=$base_url"
-)
+newman_args=()
+if [[ -n ${BASE_URL:-} ]]; then
+  newman_args+=(--env-var "serviceUrl=$base_url")
+fi
 
 idp_url=${AUTH0_DOMAIN:-${OIDC_ISSUER_URI:-}}
 idp_url=${idp_url%/}
