@@ -1,9 +1,9 @@
 {
   "tests": [
     {
-      "name": "Run Postman",
+      "name": "Run API Tests",
       "setup": "",
-      "run": "newman run -e <variant>/postman/environment.json <variant>/postman/collection.json",
+      "run": "./scripts/test-script.sh v1",
       "input": "",
       "output": "",
       "comparison": "included",
