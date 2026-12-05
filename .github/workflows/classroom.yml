@@ -36,6 +36,17 @@ jobs:
           java-version: 21
           cache: maven
 
+      - name: Validate configuration
+        run: |
+          : "${BASE_URL:?BASE_URL is empty}"
+          : "${AUTH0_DOMAIN:?AUTH0_DOMAIN is empty}"
+          : "${OIDC_ISSUER_URI:?OIDC_ISSUER_URI is empty}"
+          : "${OIDC_AUDIENCE:?OIDC_AUDIENCE is empty}"
+          : "${OIDC_CLIENT_ID:?OIDC_CLIENT_ID is empty}"
+          : "${OIDC_USERNAME:?OIDC_USERNAME is empty}"
+          : "${OIDC_CLIENT_SECRET:?OIDC_CLIENT_SECRET is empty}"
+          : "${OIDC_PASSWORD:?OIDC_PASSWORD is empty}"
+
       - name: Configure Maven mirror
         run: |
           mkdir -p ~/.m2
@@ -117,5 +128,17 @@ jobs:
         run: ./scripts/test-script.sh v1
 
       - name: Autograding
+        id: autograder
         uses: education/autograding@v1
         continue-on-error: true
+
+      - name: Github auto grader mark
+        if: steps.api_tests.outcome == 'success'
+        uses: Romanow/google-sheet-autograder-marker@v1.0
+        with:
+          google_token: ${{secrets.GOOGLE_API_KEY}}
+          sheet_id: "1xkgjUX6Qmk7rdJG-QPOToav-HWWtthJjnShIKnw3oIY"
+          homework_number: 5
+          user_column: 'D'
+          column_offset: 'F'
+          mark: "'+"
