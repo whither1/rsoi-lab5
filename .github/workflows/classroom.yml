@@ -1,33 +1,153 @@
 name: GitHub Classroom Workflow
+
 on:
   push:
-    branches: [ master ]
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+env:
+  DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+  IMAGE_TAG: ${{ github.sha }}
+  BASE_URL: ${{ vars.BASE_URL }}
+  NAMESPACE: test
+  AUTH0_DOMAIN: ${{ vars.AUTH0_DOMAIN }}
+  OIDC_ISSUER_URI: ${{ vars.OIDC_ISSUER_URI }}
+  OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
+  OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
+  OIDC_USERNAME: ${{ vars.OIDC_USERNAME }}
+  OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
+  OIDC_PASSWORD: ${{ secrets.OIDC_PASSWORD }}
+
 jobs:
   build:
     name: Autograding
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - uses: docker/setup-buildx-action@v2
-
-      # TODO build, publish to docker hub, deploy to k8s
-
-      - name: Run API Tests
-        uses: matt-ball/newman-action@master
+      - uses: actions/setup-java@v4
         with:
-          collection: <variant>/postman/collection.json
-          environment: <variant>/postman/environment.json
-          delayRequest: 100
-          reporters: '[ "cli" ]'
+          distribution: temurin
+          java-version: 21
+          cache: maven
 
-      - uses: education/autograding@v1
+      - name: Validate configuration
+        run: |
+          : "${BASE_URL:?BASE_URL is empty}"
+          : "${AUTH0_DOMAIN:?AUTH0_DOMAIN is empty}"
+          : "${OIDC_ISSUER_URI:?OIDC_ISSUER_URI is empty}"
+          : "${OIDC_AUDIENCE:?OIDC_AUDIENCE is empty}"
+          : "${OIDC_CLIENT_ID:?OIDC_CLIENT_ID is empty}"
+          : "${OIDC_USERNAME:?OIDC_USERNAME is empty}"
+          : "${OIDC_CLIENT_SECRET:?OIDC_CLIENT_SECRET is empty}"
+          : "${OIDC_PASSWORD:?OIDC_PASSWORD is empty}"
+
+      - name: Configure Maven mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>Google Maven Central mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Build and run unit tests
+        timeout-minutes: 10
+        run: |
+          cd v1
+          mvn -B -q test
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build images
+        timeout-minutes: 20
+        run: docker compose build
+
+      - name: Push images
+        timeout-minutes: 10
+        run: docker compose push flight-service ticket-service bonus-service gateway
+
+      - uses: azure/setup-kubectl@v4
+
+      - uses: azure/setup-helm@v4
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG }}" > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Deploy infrastructure
+        timeout-minutes: 10
+        run: |
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -n "$NAMESPACE" -f k8s/postgres.yaml -f k8s/rabbitmq.yaml
+          kubectl rollout status deployment/postgres -n "$NAMESPACE" --timeout=180s
+          kubectl rollout status deployment/rabbitmq -n "$NAMESPACE" --timeout=180s
+
+      - name: Deploy services
+        timeout-minutes: 15
+        run: |
+          for service in flight-service ticket-service bonus-service gateway; do
+            helm upgrade --install "$service" ./helm/rsoi-service -n "$NAMESPACE" \
+              -f "helm-values/$service.yaml" \
+              --set image.repository="$DOCKERHUB_USER/rsoi-$service" \
+              --set image.tag="$IMAGE_TAG" \
+              --set oidc.issuerUri="$OIDC_ISSUER_URI" \
+              --wait --timeout 5m
+          done
+
+      - name: Wait before services are ready
+        run: kubectl rollout status deployment/gateway -n "$NAMESPACE" --timeout=180s
+
+      - name: Install Newman
+        run: npm install -g newman
+
+      - name: Prepare test environment
+        run: |
+          cat > "$HOME/.rsoi-env" <<EOF
+          BASE_URL=$BASE_URL
+          AUTH0_DOMAIN=$AUTH0_DOMAIN
+          OIDC_ISSUER_URI=$OIDC_ISSUER_URI
+          OIDC_AUDIENCE=$OIDC_AUDIENCE
+          OIDC_CLIENT_ID=$OIDC_CLIENT_ID
+          OIDC_CLIENT_SECRET=$OIDC_CLIENT_SECRET
+          OIDC_USERNAME=$OIDC_USERNAME
+          OIDC_PASSWORD=$OIDC_PASSWORD
+          EOF
+          chmod 600 "$HOME/.rsoi-env"
+
+      - name: Run API tests
+        timeout-minutes: 10
+        run: ./scripts/test-script.sh v1
+
+      - name: Autograding
         id: autograder
+        uses: education/autograding@v1
         continue-on-error: true
 
       - name: Github auto grader mark
+        if: steps.api_tests.outcome == 'success'
         uses: Romanow/google-sheet-autograder-marker@v1.0
         with:
           google_token: ${{secrets.GOOGLE_API_KEY}}
@@ -36,3 +156,7 @@ jobs:
           user_column: 'D'
           column_offset: 'F'
           mark: "'+"
+
+      - name: Remove test environment
+        if: always()
+        run: rm -f "$HOME/.rsoi-env"
